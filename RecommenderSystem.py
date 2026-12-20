@@ -8,19 +8,17 @@ import os
 import time
 import random
 import heapq
-import sys
-from array import array
+from operator import mul, add, lt
 from itertools import compress
-from operator import mul, add
 from datetime import datetime
 
 # parametres del k-means
 NUM_GRUPS = 100
 GRUPS_A_MIRAR = 3
 
-# parametres de la fase 3 (index exacte del punt mig)
-BITS_V = 11             # bits de precisio dels vectors quantitzats
-BITS_M = 19             # sum(|punt mig quantitzat|) <= 2^19 (no es desborda 32 bits)
+# parametres del graf de la fase 3
+UMBRAL = 0.7            # aresta si la similitud es mes gran que aixo
+TEMPS_MAXIM = 420       # segons maxims per construir el graf
 TEMPS_CACHE = 500       # segons maxims per precalcular la fase 2
 
 
@@ -63,12 +61,12 @@ class RecommenderSystem:
 
         self.grups = []       # llista de llistes d'uuids
         self.centres = []     # vector central de cada grup
+        self.noms = []        # id -> uuid (nodes del graf)
+        self.ids = {}         # uuid -> id
+        self.veins = []       # id -> [ids dels veins]
+        self.pesos = []       # id -> [pes de cada aresta]
         self.cache = {}       # uuid -> 10 imatges mes semblants (precalculat)
-
-        # index de la fase 3
-        self.candidats = []   # imatges amb prompt i vector (en l'ordre de self.prompts)
-        self.posicio = {}     # uuid -> posicio dins de self.candidats
-        self.columnes = []    # una "columna empaquetada" (enter gran) per dimensio
+        self.graf_complet = False
 
     def preprocess(self):
         # 1:normalitzo els vectors, aixi el cosinus es nomes el producte escalar
@@ -78,8 +76,8 @@ class RecommenderSystem:
         # 2:agrupo les imatges amb k-means
         self._kmeans(num_grups=NUM_GRUPS, iteracions=4)
 
-        # 3:index per a la fase 3
-        self._crear_index_fase3()
+        # 3:graf per a la fase 3
+        self._crear_graf()
 
         # 4:si queda temps, precalculo les 10 mes semblants de cada imatge
         for u in self.vectors:
@@ -87,57 +85,39 @@ class RecommenderSystem:
                 break
             self.cache[u] = [v for s, v in self._veins(u, 10)]
 
-    def _crear_index_fase3(self):
-        # La fase 3 busca la imatge (amb prompt) mes semblant al punt mig
-        # entre les dues imatges. Fer-ho a pel son 10.000 productes escalars
-        # per consulta (~0.1-0.2 s). Per anar molt mes rapid:
-        #   - quantitzo els vectors a enters petits (cada dimensio amb la seva escala)
-        #   - per cada dimensio d, empaqueto el valor d de TOTES les imatges en
-        #     un sol enter gran de Python (32 bits per imatge)
-        #   - aixi, multiplicar el punt mig per tots els vectors son nomes
-        #     512 operacions amb enters grans (que Python fa en C)
-        # El resultat es aproximat, pero amb una cota d'error exacta; despres
-        # recalculo exactament els pocs candidats que poden ser el maxim,
-        # de manera que el resultat es IDENTIC al de _cami_punt_mig.
-        self.candidats = [u for u in self.prompts if u in self.vectors]
-        self.posicio = {u: i for i, u in enumerate(self.candidats)}
-        n = len(self.candidats)
-        if n == 0:
-            return
-        dim = len(self.vectors[self.candidats[0]])
-        lim = 1 << BITS_V
-
-        # escala de cada dimensio: el valor mes gran (en absolut) va a 2^BITS_V
-        maxims = [0.0] * dim
-        for u in self.candidats:
-            maxims = list(map(max, maxims, map(abs, self.vectors[u])))
-        self.escales = [lim / m if m > 0 else 0.0 for m in maxims]
-        self.inv_escales = [1.0 / e if e > 0 else 0.0 for e in self.escales]
-
-        desp = lim * 2                 # perque tots els valors siguin positius
-        quant = []
-        self.max_l1 = 0                # el maxim de sum(|qv|) entre totes les imatges
-        for u in self.candidats:
-            q = [round(x * e) for x, e in zip(self.vectors[u], self.escales)]
-            self.max_l1 = max(self.max_l1, sum(map(abs, q)))
-            quant.append([x + desp for x in q])
-
-        gran = sys.byteorder == "big"
-        self.columnes = []
-        for d in range(dim):
-            col = array("I", [q[d] for q in quant])
-            if gran:
-                col.byteswap()
-            self.columnes.append(int.from_bytes(col.tobytes(), "little"))
-        quant = None
-
-        # un 1 a cada casella de 32 bits (per sumar constants a totes les caselles)
-        uns = array("I", [1]) * n
-        if gran:
-            uns.byteswap()
-        self.uns = int.from_bytes(uns.tobytes(), "little")
-        self.desp_v = desp
-        self.n_cand = n
+    def _crear_graf(self):
+        # nodes = imatges amb prompt
+        # aresta entre dues imatges si la similitud > UMBRAL, pes = 1 - similitud
+        # Per anar mes rapid, cada node es un enter (posicio en l'ordre alfabetic
+        # dels uuids, aixi el heap desempata igual que amb els strings) i el graf
+        # son dues llistes per node: veins i pesos.
+        nodes = [u for u in self.prompts if u in self.vectors]
+        self.noms = sorted(nodes)
+        self.ids = {u: i for i, u in enumerate(self.noms)}
+        n = len(nodes)
+        self.veins = [[] for _ in range(n)]
+        self.pesos = [[] for _ in range(n)]
+        vecs = [self.vectors[u] for u in nodes]
+        ids = [self.ids[u] for u in nodes]
+        for i in range(n):
+            # si tardo massa paro i la fase 3 fara servir el punt mig
+            if time.time() - self.inici > TEMPS_MAXIM:
+                return
+            vu = vecs[i]
+            iu = ids[i]
+            vu_veins = self.veins[iu]
+            vu_pesos = self.pesos[iu]
+            sims = [sum(map(mul, vu, w)) for w in vecs[i + 1:]]
+            for j, s in enumerate(sims, i + 1):
+                if s > UMBRAL:
+                    # max per si s surt 1.0000001 (imatges repetides)
+                    pes = max(0.0, 1 - s)
+                    iv = ids[j]
+                    vu_veins.append(iv)
+                    vu_pesos.append(pes)
+                    self.veins[iv].append(iu)
+                    self.pesos[iv].append(pes)
+        self.graf_complet = True
 
     @staticmethod
     def cosine_similarity(vec_a, vec_b):
@@ -219,11 +199,85 @@ class RecommenderSystem:
         if uuid_1 not in self.vectors or uuid_2 not in self.vectors:
             return []
 
-        if self.columnes:
-            cami = self._cami_punt_mig_rapid(uuid_1, uuid_2)
-        else:
+        cami = None
+        if self.graf_complet and uuid_1 in self.ids and uuid_2 in self.ids:
+            cami = self._dijkstra_doble(uuid_1, uuid_2)
+
+        # si no hi ha cami pel graf, faig servir el punt mig
+        if cami is None:
             cami = self._cami_punt_mig(uuid_1, uuid_2)
+
         return [self.prompts.get(u, "") for u in cami]
+
+    def _dijkstra_doble(self, uuid_1, uuid_2):
+        # dijkstra des dels dos extrems a la vegada (el graf no te direccio)
+        # para quan les dues cerques ja no poden millorar el millor cami trobat
+        if uuid_1 == uuid_2:
+            return [uuid_1]
+        inici = self.ids[uuid_1]
+        final = self.ids[uuid_2]
+        n = len(self.noms)
+        INF = float("inf")
+        dist = [[INF] * n, [INF] * n]
+        dist[0][inici] = 0.0
+        dist[1][final] = 0.0
+        anterior = [[-1] * n, [-1] * n]
+        cues = [[(0.0, inici)], [(0.0, final)]]
+        fets = [bytearray(n), bytearray(n)]
+        veins = self.veins
+        pesos = self.pesos
+        heappop = heapq.heappop
+        heappush = heapq.heappush
+        millor = INF
+        trobada = -1
+
+        while cues[0] and cues[1]:
+            if cues[0][0][0] + cues[1][0][0] >= millor:
+                break
+            # avanço per la cua que te la distancia mes petita
+            c = 0 if cues[0][0][0] <= cues[1][0][0] else 1
+            cua = cues[c]
+            d, u = heappop(cua)
+            fet = fets[c]
+            if fet[u]:
+                continue
+            fet[u] = 1
+            dc = dist[c]
+            ant = anterior[c]
+            dalt = dist[1 - c]
+            vu = veins[u]
+            novas = [d + p for p in pesos[u]]
+            # relaxo de cop tots els veins que milloren (cada vei surt un sol cop)
+            for i in compress(range(len(vu)), map(lt, novas, map(dc.__getitem__, vu))):
+                v = vu[i]
+                nova = novas[i]
+                dc[v] = nova
+                ant[v] = u
+                heappush(cua, (nova, v))
+            # si l'altra cerca ja ha arribat a algun vei, tinc un cami
+            # (min + index = el primer vei amb el valor minim, com el bucle original)
+            if vu:
+                totals = list(map(add, novas, map(dalt.__getitem__, vu)))
+                m = min(totals)
+                if m < millor:
+                    millor = m
+                    trobada = vu[totals.index(m)]
+
+        if trobada < 0:
+            return None
+
+        # tros des de l'inici fins al punt de trobada
+        cami = [trobada]
+        while cami[-1] != inici:
+            cami.append(anterior[0][cami[-1]])
+        cami.reverse()
+        # tros des del punt de trobada fins al final
+        x = trobada
+        while x != final:
+            x = anterior[1][x]
+            cami.append(x)
+        noms = self.noms
+        return [noms[i] for i in cami]
 
     def _cami_punt_mig(self, uuid_1, uuid_2):
         inici = self.vectors[uuid_1]
@@ -236,65 +290,6 @@ class RecommenderSystem:
         for u in self.prompts:
             if u == uuid_1 or u == uuid_2 or u not in self.vectors:
                 continue
-            s = self._dot(mig, self.vectors[u])
-            if s > millor_sim:
-                millor_sim = s
-                millor = u
-
-        cami = [uuid_1]
-        if millor is not None:
-            cami.append(millor)
-        cami.append(uuid_2)
-        return cami
-
-    def _cami_punt_mig_rapid(self, uuid_1, uuid_2):
-        # mateix resultat que _cami_punt_mig, pero sense 10.000 productes escalars
-        inici = self.vectors[uuid_1]
-        final = self.vectors[uuid_2]
-        mig = self._normalitzar(list(map(add, inici, final)))
-
-        # 1: punt mig, dividit per l'escala de cada dimensio i quantitzat
-        #    de manera que sum(|qm|) <= 2^BITS_M (aixi cap casella es desborda)
-        mp = list(map(mul, mig, self.inv_escales))
-        l1 = sum(map(abs, mp))
-        if l1 == 0:
-            return self._cami_punt_mig(uuid_1, uuid_2)
-        escala_m = (1 << BITS_M) / l1
-        qm = [round(x * escala_m) for x in mp]
-
-        # 2: producte (aproximat) del punt mig amb totes les imatges de cop
-        #    casella = sum(qm * (qv + desp)) - desp * sum(qm) + 2^31 = sum(qm * qv) + 2^31
-        base = ((1 << 31) - self.desp_v * sum(qm)) * self.uns
-        total = sum(map(mul, qm, self.columnes), base)
-        caselles = array("I")
-        caselles.frombytes(total.to_bytes(4 * self.n_cand, "little"))
-        if sys.byteorder == "big":
-            caselles.byteswap()
-
-        # les dues imatges de la consulta no poden ser el resultat
-        for u in (uuid_1, uuid_2):
-            i = self.posicio.get(u)
-            if i is not None:
-                caselles[i] = 0
-        if len(caselles) == 0:
-            return [uuid_1, uuid_2]
-        millor_aprox = max(caselles)
-        if millor_aprox == 0:
-            return [uuid_1, uuid_2]
-
-        # 3: cota de l'error (en les unitats de les caselles):
-        #    |real * escala_m - aprox| <= 0.5 * escala_m * sum(|mp|) + 0.5 * sum(|qv|)
-        err = 0.5 * escala_m * l1 + 0.5 * self.max_l1
-        marge = int(2 * err + 1e-6 * escala_m) + 2
-        llindar = millor_aprox - marge
-
-        # 4: nomes aquests poden ser el maxim real; els recalculo exactament
-        #    en el mateix ordre que l'original (aixi els empats es resolen igual)
-        posicions = compress(range(self.n_cand), map(llindar.__le__, caselles))
-        millor = None
-        millor_sim = -2.0
-        for i in posicions:
-            u = self.candidats[i]
             s = self._dot(mig, self.vectors[u])
             if s > millor_sim:
                 millor_sim = s
